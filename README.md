@@ -2,6 +2,10 @@
 
 # Citus Docker image (Citus distributed PostgreSQL 14.3, 13.5, 12.1)
 
+[![Running Citus in production? Email an engineer](https://img.shields.io/badge/Running_Citus_in_production%3F-Email_an_engineer-0a7d3b?style=for-the-badge)](mailto:contact@upstreamyard.com?subject=Citus%20image%3A%20&body=What%20we%20run%20Citus%20for%3A%0D%0A%0D%0AWhere%20we%20are%20stuck%20or%20what%20we%20need%3A%0D%0A)
+
+**Questions about this image?** We build and test it, and we answer every email ourselves, usually within two days. Ask about upgrades, configuration, hardened or custom images, or anything else. A one-line question is fine: **[contact@upstreamyard.com](mailto:contact@upstreamyard.com?subject=Citus%20image%3A%20)**
+
 Multi-arch (`amd64`, `arm64`) and signed **Citus Docker image** for every maintained Citus release line: **14.3** on PostgreSQL 16, 17 and 18, **13.5** on PostgreSQL 16 and 17, and **12.1** on PostgreSQL 15 and 16. Citus turns PostgreSQL into a **distributed database**: tables are sharded across worker nodes, and queries run in parallel. This image runs a **Citus cluster without `trust` auth**: nodes log in to each other with a password and TLS. **Workers add themselves** to the coordinator, so no extra manager container or Docker socket is needed. **Online rebalancing** works out of the box, and the container runs as non-root. It works with Docker, Docker Compose and Kubernetes, and is a drop-in alternative to the official `citusdata/citus` image, with the same tag names.
 
 > Community-maintained by **upstreamyard**. This is not an official Citus image. Citus is licensed under AGPL-3.0 (see [Licences](#licences)).
@@ -187,6 +191,8 @@ Rules for your own manifests:
 
 **High availability:** every Citus node is a single PostgreSQL server. This image doesn't add streaming replicas or automatic failover per node. If a worker's volume is lost, the shards on it are lost.
 
+> **Not sure about your values or manifests?** [Tell us about your setup](mailto:contact@upstreamyard.com?subject=Citus%20on%20Kubernetes%3A%20) and we'll share what we found while testing.
+
 ## Migrating from the official `citusdata/citus` image
 
 - **Tags:** the same names (`14.3.0`, `14.3.0-pg17`, …) select the same Citus and PostgreSQL versions.
@@ -260,5 +266,19 @@ docker buildx imagetools inspect upstreamyard/citus:14.3 --format '{{ json .SBOM
 | Our packaging (Dockerfile, scripts) | Apache-2.0 | – | this repository |
 
 ## Support
+
+### Talk to the people who build this image
+
+Email **[contact@upstreamyard.com](mailto:contact@upstreamyard.com?subject=Citus%20image%3A%20&body=What%20we%20run%20Citus%20for%3A%0D%0A%0D%0AWhere%20we%20are%20stuck%20or%20what%20we%20need%3A%0D%0A)**. The maintainers of this image read and answer it.
+
+You can write to us about:
+
+- **setup:** configuration, connecting Citus to your other services, Kubernetes manifests;
+- **problems:** a failing upgrade, a container that won't start, errors you can't explain;
+- **security:** hardened or minimal images, custom base images, CVEs in the image.
+
+Not sure if your question fits? Send it anyway. Two sentences about what you run and where you're stuck are enough.
+
+### Bugs
 
 Issues with the image: [open an issue here](https://github.com/upstreamyard/citus/issues). Questions about using Citus: [Citus documentation](https://docs.citusdata.com/) and [Citus on GitHub](https://github.com/citusdata/citus).
