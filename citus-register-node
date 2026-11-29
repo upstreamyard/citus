@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# upstreamyard Citus image: adds this node to the Citus coordinator as a worker.
+# Started in the background by citus-entrypoint.sh when CITUS_COORDINATOR_HOST is set.
+# Safe to run on every start: citus_add_node() returns the existing node ID when the
+# node is already registered.
+set -Eeuo pipefail
+
+log() { echo "citus-register-node: $*" >&2; }
+
+# Kubernetes sets <SERVICE>_PORT=tcp://IP:PORT for every Service in the namespace, so a
+# Service named citus-coordinator sets CITUS_COORDINATOR_PORT. Only plain numbers count.
+port_or_default() { if [[ ${1:-} =~ ^[0-9]+$ ]]; then echo "$1"; else echo "$2"; fi; }
+
+coordinator_host=$CITUS_COORDINATOR_HOST
+coordinator_port=$(port_or_default "${CITUS_COORDINATOR_PORT:-}" 5432)
+node_host=${CITUS_NODE_HOST:-$(hostname -f 2>/dev/null || hostname)}
+node_port=$(port_or_default "${CITUS_NODE_PORT:-}" "${PGPORT:-5432}")
+user=${POSTGRES_USER:-postgres}
+db=${POSTGRES_DB:-$user}
+
+coordinator_psql() {
+	psql -X -q -t -A -v ON_ERROR_STOP=1 \
+		"host=$coordinator_host port=$coordinator_port user=$user dbname=$db connect_timeout=5" "$@"
+}
+
+# 1. Wait until the local server accepts TCP connections and has the citus extension.
+#    The temporary server docker-entrypoint.sh runs while creating a new data
+#    directory only listens on the Unix socket, so it is skipped.
+until [ "$(psql -X -q -t -A -h 127.0.0.1 -p "${PGPORT:-5432}" -U "$user" -d "$db" \
+	-c "SELECT count(*) FROM pg_extension WHERE extname = 'citus'" 2>/dev/null)" = "1" ]; do
+	sleep 2
+done
+
+# 2. Register with the coordinator; retry until it is reachable.
+attempt=0
+while true; do
+	attempt=$((attempt + 1))
+	if out=$(coordinator_psql -v coord="$coordinator_host" -v cport="$coordinator_port" \
+		-v node="$node_host" -v nport="$node_port" 2>&1 <<'SQL'
+-- Workers connect back to the coordinator, so it must be in the metadata under a name
+-- they can reach. A coordinator that started single-node registered itself as localhost.
+SELECT citus_set_coordinator_host(:'coord', :'cport'::int)
+WHERE NOT EXISTS (SELECT 1 FROM pg_dist_node WHERE groupid = 0
+                  AND nodename NOT IN ('localhost', '127.0.0.1', '::1'));
+SELECT citus_add_node(:'node', :'nport'::int);
+SQL
+	); then
+		log "registered ${node_host}:${node_port} with coordinator ${coordinator_host}:${coordinator_port} (node ID ${out##*$'\n'})"
+		exit 0
+	fi
+	# Log the first failure and then every 15th (about every 30 s).
+	if [ $((attempt % 15)) -eq 1 ]; then
+		log "cannot register with coordinator ${coordinator_host}:${coordinator_port} yet, retrying: ${out//$'\n'/ }"
+	fi
+	sleep 2
+done

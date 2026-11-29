@@ -1,0 +1,5 @@
+#!/bin/sh
+# upstreamyard Citus image: healthy once PostgreSQL accepts TCP connections.
+# Uses TCP on purpose: while a new data directory is being created, the temporary
+# server only listens on the Unix socket, so the container isn't reported healthy early.
+exec pg_isready -q -h 127.0.0.1 -p "${PGPORT:-5432}" -t 5
