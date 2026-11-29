@@ -1,0 +1,275 @@
+name: Build & publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Daily: pick up new Citus releases and new PostgreSQL base images automatically.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Citus version to build (e.g. 14.3.0). Empty = newest release of every maintained line."
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even if the image is already published with the current base image"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: citusdata/citus
+  IMAGE_NAME: citus
+  PLATFORMS: linux/amd64,linux/arm64
+  # Citus release lines we build (newest release of each). The line of the newest
+  # Citus release is always added, so a new major version is picked up automatically.
+  CITUS_LINES: "14 13 12"
+  # Oldest PostgreSQL major still supported by the PostgreSQL project (14 ended 2026-11).
+  PG_MIN_MAJOR: "15"
+  # Debian release of the official postgres base image.
+  BASE_SUITE: trixie
+  # Exact <citus>-pg<major> pairs that don't build. Remove an entry once fixed.
+  # 13.5.0-pg15: Citus 13.5.0 doesn't compile against PostgreSQL 15.20
+  # (https://github.com/citusdata/citus/issues/8976).
+  EXCLUDE: "13.5.0-pg15"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read   # read labels of already published images, also while private
+    outputs:
+      matrix: ${{ steps.v.outputs.matrix }}
+      any: ${{ steps.v.outputs.any }}
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+          GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/citus
+        run: |
+          set -euo pipefail
+          releases=$(gh api "repos/$UPSTREAM_REPO/releases?per_page=100" \
+            --jq '.[] | select(.prerelease | not) | select(.draft | not) | .tag_name' \
+            | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vr)
+          newest=$(echo "$releases" | head -1)
+          newest_of() { echo "$releases" | grep -E "^${1//./\\.}\." | head -1 || true; }
+
+          if [ -n "$INPUT_VERSION" ]; then
+            versions=${INPUT_VERSION#v}
+          else
+            versions=$(for line in ${newest%%.*} $CITUS_LINES; do newest_of "$line"; done | sort -Vru)
+          fi
+          echo "Newest Citus: $newest | building: ${versions//$'\n'/ }"
+
+          entries=()
+          for version in $versions; do
+            minor=$(echo "$version" | cut -d. -f1-2)
+            major=$(echo "$version" | cut -d. -f1)
+            # PostgreSQL majors this Citus release supports, from its configure.ac.
+            pgs=$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/v$version/configure.ac" \
+              | grep -E 'version_num" != ' | grep -oE "'[0-9]+'" | tr -d "'" | sort -n \
+              | awk -v min="$PG_MIN_MAJOR" '$1 >= min')
+            [ -n "$pgs" ] || { echo "No supported PostgreSQL major for Citus $version"; exit 1; }
+            newest_pg=$(echo "$pgs" | tail -1)
+            for pg in $pgs; do
+              if [[ " $EXCLUDE " == *" $version-pg$pg "* ]]; then
+                echo "$version-pg$pg is excluded (EXCLUDE), skipping."
+                continue
+              fi
+              base="docker.io/library/postgres:${pg}-${BASE_SUITE}"
+              digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -r .digest)
+              pg_version=$(docker buildx imagetools inspect "$base" --format '{{json (index .Image "linux/amd64")}}' \
+                | jq -r '.config.Env[] | select(startswith("PG_VERSION=")) | sub("PG_VERSION="; "") | sub("-.*"; "")')
+
+              # Skip when this image is already published on the current base image.
+              if [ "$EVENT" = "schedule" ] || { [ "$EVENT" = "workflow_dispatch" ] && [ "$FORCE" != "true" ]; }; then
+                published=$(docker buildx imagetools inspect "${GHCR_IMAGE,,}:$version-pg$pg" \
+                  --format '{{json (index .Image "linux/amd64")}}' 2>/dev/null \
+                  | jq -r '.config.Labels["org.opencontainers.image.base.digest"] // empty' || true)
+                if [ "$published" = "$digest" ]; then
+                  echo "$version-pg$pg already published on $base@$digest, skipping."
+                  continue
+                fi
+              fi
+
+              entries+=("$(jq -nc --arg v "$version" --arg minor "$minor" --arg major "$major" \
+                --arg pg "$pg" --arg pg_version "$pg_version" --arg base "$base" --arg digest "$digest" \
+                --argjson newest_pg "$([ "$pg" = "$newest_pg" ] && echo true || echo false)" \
+                --argjson tag_minor "$([ "$version" = "$(newest_of "$minor")" ] && echo true || echo false)" \
+                --argjson tag_major "$([ "$version" = "$(newest_of "$major")" ] && echo true || echo false)" \
+                --argjson latest "$([ "$version" = "$newest" ] && [ "$pg" = "$newest_pg" ] && echo true || echo false)" \
+                '{version:$v, minor:$minor, major:$major, pg:$pg, pg_version:$pg_version, base:$base,
+                  digest:$digest, newest_pg:$newest_pg, tag_minor:$tag_minor, tag_major:$tag_major, latest:$latest}')")
+            done
+          done
+          matrix=$(printf '%s\n' "${entries[@]}" | jq -sc '{include: map(select(. != null))}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "any=$([ ${#entries[@]} -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "$matrix" | jq .
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    name: build (${{ matrix.version }}-pg${{ matrix.pg }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    permissions:
+      contents: read
+      packages: write   # push to GHCR
+      id-token: write   # keyless cosign signing
+    env:
+      VERSION: ${{ matrix.version }}
+      PUBLISH: ${{ github.event_name != 'pull_request' }}
+      DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      QUAY_ENABLED: ${{ secrets.QUAY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out Citus v${{ env.VERSION }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: v${{ env.VERSION }}
+          path: upstream
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      # ---------- Smoke test (amd64) before anything is published ----------
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: citus:smoke
+          build-args: |
+            PG_MAJOR=${{ matrix.pg }}
+            BASE_IMAGE=${{ matrix.base }}@${{ matrix.digest }}
+            CITUS_VERSION=${{ env.VERSION }}
+          cache-from: type=gha,scope=${{ matrix.version }}-pg${{ matrix.pg }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.version }}-pg${{ matrix.pg }}
+
+      - name: Smoke test (cluster, auth, TLS, rebalance, shutdown)
+        run: scripts/smoke-test.sh citus:smoke
+
+      # ---------- Publish ----------
+      - name: Log in to Docker Hub
+        if: env.PUBLISH == 'true' && env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Log in to Quay.io
+        if: env.PUBLISH == 'true' && env.QUAY_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ vars.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Image names
+        id: images
+        env:
+          OWNER: ${{ github.repository_owner }}
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE || github.repository_owner }}
+          QUAY_NAMESPACE: ${{ vars.QUAY_NAMESPACE || github.repository_owner }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "ghcr.io/${OWNER,,}/$IMAGE_NAME"
+            [ "$DOCKERHUB_ENABLED" = "true" ] && echo "docker.io/${DOCKERHUB_NAMESPACE,,}/$IMAGE_NAME"
+            [ "$QUAY_ENABLED" = "true" ] && echo "quay.io/${QUAY_NAMESPACE,,}/$IMAGE_NAME"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.list }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ env.VERSION }}-pg${{ matrix.pg_version }}
+            type=raw,value=${{ env.VERSION }}-pg${{ matrix.pg }}
+            type=raw,value=${{ matrix.minor }}-pg${{ matrix.pg }},enable=${{ matrix.tag_minor }}
+            type=raw,value=${{ matrix.major }}-pg${{ matrix.pg }},enable=${{ matrix.tag_major }}
+            type=raw,value=${{ env.VERSION }},enable=${{ matrix.newest_pg }}
+            type=raw,value=${{ matrix.minor }},enable=${{ matrix.newest_pg && matrix.tag_minor }}
+            type=raw,value=${{ matrix.major }},enable=${{ matrix.newest_pg && matrix.tag_major }}
+            type=raw,value=latest,enable=${{ matrix.latest }}
+          labels: |
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.base.name=${{ matrix.base }}
+            org.opencontainers.image.base.digest=${{ matrix.digest }}
+
+      - name: Build and push (multi-arch)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            PG_MAJOR=${{ matrix.pg }}
+            BASE_IMAGE=${{ matrix.base }}@${{ matrix.digest }}
+            CITUS_VERSION=${{ env.VERSION }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.version }}-pg${{ matrix.pg }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.version }}-pg${{ matrix.pg }}
+
+      - name: Install cosign
+        if: env.PUBLISH == 'true'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign images (keyless)
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGES: ${{ steps.images.outputs.list }}
+        run: |
+          for img in $IMAGES; do
+            cosign sign --yes "${img}@${DIGEST}"
+          done
+
+      - name: Sync Docker Hub description
+        if: env.PUBLISH == 'true' && env.DOCKERHUB_ENABLED == 'true' && github.ref == 'refs/heads/main' && matrix.latest
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ vars.DOCKERHUB_NAMESPACE || github.repository_owner }}/${{ env.IMAGE_NAME }}
+          short-description: "Citus distributed PostgreSQL: multi-arch, non-root, password auth, every Citus line, signed"
+          readme-filepath: ./README.md

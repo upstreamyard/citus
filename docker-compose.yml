@@ -1,0 +1,50 @@
+# Citus cluster: one coordinator and two workers. Workers add themselves to the
+# coordinator (CITUS_COORDINATOR_HOST). All nodes share one password.
+#   export POSTGRES_PASSWORD=change-me   (every docker compose command needs it)
+#   docker compose up -d --wait
+#   psql "postgresql://postgres:change-me@localhost:5432/postgres"
+# More workers: copy worker-2 with a new name, hostname and volume. Keep hostnames
+# fixed; Citus stores them in its metadata.
+
+x-citus: &citus
+  image: upstreamyard/citus:14.3
+  restart: unless-stopped
+  environment: &env
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  healthcheck:
+    test: ["CMD", "healthcheck"]
+    interval: 5s
+    timeout: 5s
+    retries: 10
+
+services:
+  coordinator:
+    <<: *citus
+    hostname: coordinator
+    ports:
+      - "5432:5432"
+    volumes:
+      - coordinator-data:/var/lib/postgresql
+
+  worker-1:
+    <<: *citus
+    hostname: worker-1
+    environment:
+      <<: *env
+      CITUS_COORDINATOR_HOST: coordinator
+    volumes:
+      - worker-1-data:/var/lib/postgresql
+
+  worker-2:
+    <<: *citus
+    hostname: worker-2
+    environment:
+      <<: *env
+      CITUS_COORDINATOR_HOST: coordinator
+    volumes:
+      - worker-2-data:/var/lib/postgresql
+
+volumes:
+  coordinator-data:
+  worker-1-data:
+  worker-2-data:

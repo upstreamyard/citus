@@ -1,0 +1,160 @@
+# Citus on Kubernetes without Helm: one coordinator and two workers.
+#   kubectl create secret generic citus-auth --from-literal=password='change-me'
+#   kubectl apply -f citus.yaml
+#   kubectl exec -it citus-coordinator-0 -- psql -U postgres -c 'SELECT * FROM citus_get_active_worker_nodes()'
+# Workers add themselves to the coordinator under their stable pod DNS name
+# (citus-worker-N.citus-worker.<namespace>.svc.cluster.local).
+# Scale out: kubectl scale statefulset citus-worker --replicas=3, then
+#   SELECT citus_rebalance_start();
+# Scale in: drain the highest-numbered worker first (see README, "Removing a worker").
+apiVersion: v1
+kind: Service
+metadata:
+  name: citus-coordinator
+  labels: {app.kubernetes.io/name: citus, app.kubernetes.io/component: coordinator}
+spec:
+  selector: {app.kubernetes.io/name: citus, app.kubernetes.io/component: coordinator}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+# Headless: gives every worker pod a stable DNS name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: citus-worker
+  labels: {app.kubernetes.io/name: citus, app.kubernetes.io/component: worker}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app.kubernetes.io/name: citus, app.kubernetes.io/component: worker}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: citus-coordinator
+spec:
+  serviceName: citus-coordinator
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: citus, app.kubernetes.io/component: coordinator}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: citus, app.kubernetes.io/component: coordinator}
+    spec:
+      terminationGracePeriodSeconds: 60
+      # Kubernetes would set CITUS_COORDINATOR_PORT=tcp://... from the Service name.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: citus
+          image: upstreamyard/citus:14.3
+          ports:
+            - {name: postgres, containerPort: 5432}
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: citus-auth, key: password}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          startupProbe:
+            exec: {command: [healthcheck]}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec: {command: [healthcheck]}
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: [healthcheck]}
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql}
+            - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - {name: run, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 256Mi}}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: citus-worker
+spec:
+  serviceName: citus-worker
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app.kubernetes.io/name: citus, app.kubernetes.io/component: worker}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: citus, app.kubernetes.io/component: worker}
+    spec:
+      terminationGracePeriodSeconds: 60
+      # Kubernetes would set CITUS_COORDINATOR_PORT=tcp://... from the Service name.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: citus
+          image: upstreamyard/citus:14.3
+          ports:
+            - {name: postgres, containerPort: 5432}
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: citus-auth, key: password}}
+            - name: CITUS_COORDINATOR_HOST
+              value: citus-coordinator
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          startupProbe:
+            exec: {command: [healthcheck]}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec: {command: [healthcheck]}
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: [healthcheck]}
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql}
+            - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - {name: run, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 256Mi}}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}

@@ -1,0 +1,26 @@
+# upstreamyard/citus
+
+> Multi-arch (amd64, arm64), cosign-signed Citus Docker image (Citus distributed PostgreSQL) by upstreamyard; not an official Citus image. Citus 14.3 on PostgreSQL 16/17/18, 13.5 on 16/17, 12.1 on 15/16. Tags: `14.3.0`, `14.3`, `14`, `latest` (PostgreSQL 18), `<citus>-pg<major>` (e.g. `14.3-pg17`, `12-pg15`), `<citus>-pg<major>.<minor>`. Port 5432, non-root UID 10001, probe `exec: [healthcheck]`. Data: `/var/lib/postgresql` (PostgreSQL 18) or `/var/lib/postgresql/data` (15–17). Required: `POSTGRES_PASSWORD`, identical on every node, as are `POSTGRES_USER` and `POSTGRES_DB`. Workers set `CITUS_COORDINATOR_HOST` and register themselves; nodes log in to each other with a password (scram-sha-256) over TLS, no `trust`. New data directories have `wal_level = logical`, so `citus_rebalance_start()` and `citus_drain_node()` work online. Extensions: citus, hll, topn, pgvector, pg_cron.
+
+Key facts: worker names must be stable (Compose `hostname:`, Kubernetes StatefulSet + headless Service; registered name `CITUS_NODE_HOST`, default `hostname -f`). Application roles need `CITUS_PGPASS_FILE` on every node for distributed queries (else `fe_sendauth: no password supplied`). In Kubernetes set `enableServiceLinks: false`. Scale in: drain, `CALL citus_cleanup_orphaned_resources()`, remove node, delete its volume. No per-node failover.
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/upstreamyard/citus/main/README.md): tags, comparison with the official image, quick start, Compose cluster, configuration, scaling, Kubernetes, migration, FAQ
+- [AGENTS.md](https://raw.githubusercontent.com/upstreamyard/citus/main/AGENTS.md): image facts table, deployment rules, repository conventions
+
+## Examples
+
+- [docker-compose.yml](https://raw.githubusercontent.com/upstreamyard/citus/main/docker-compose.yml): coordinator and two self-registering workers
+- [Kubernetes manifests](https://raw.githubusercontent.com/upstreamyard/citus/main/examples/kubernetes/citus.yaml): coordinator and worker StatefulSets, Services, non-root and read-only root filesystem
+
+## Citus project
+
+- [Citus repository](https://github.com/citusdata/citus): source, issues, releases
+- [Citus documentation](https://docs.citusdata.com/): distributing tables, rebalancing, functions reference
+
+## Optional
+
+- [Build workflow](https://raw.githubusercontent.com/upstreamyard/citus/main/.github/workflows/build.yml): how images are resolved, built, tested, signed and published
+- [Dockerfile](https://raw.githubusercontent.com/upstreamyard/citus/main/Dockerfile)
+- [Smoke test](https://raw.githubusercontent.com/upstreamyard/citus/main/scripts/smoke-test.sh)
